@@ -90,3 +90,14 @@ def test_sin_modelo_devuelve_503(monkeypatch, tmp_path, valid_customer):
     with TestClient(app) as no_model_client:
         assert no_model_client.get("/health").status_code == 503
         assert no_model_client.post("/predict", json=valid_customer).status_code == 503
+
+
+def test_falla_en_calentamiento_devuelve_503(monkeypatch, valid_customer):
+    """Si el modelo carga pero no puede predecir, el servicio no se declara sano."""
+    def predict_roto(self, customer):
+        raise RuntimeError("modelo incompatible")
+
+    monkeypatch.setattr("src.inference.predictor.ChurnPredictor.predict", predict_roto)
+    with TestClient(app) as broken_client:
+        assert broken_client.get("/health").status_code == 503
+        assert broken_client.post("/predict", json=valid_customer).status_code == 503

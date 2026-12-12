@@ -286,7 +286,7 @@ Indica si el servicio está operativo, qué versión de la aplicación corre y q
 ```json
 {
   "status": "ok",
-  "app_version": "1.0.0",
+  "app_version": "1.0.1",
   "git_commit": "<commit completo del que se construyó la imagen>",
   "model_loaded": true,
   "model_name": "customer-churn-model",
@@ -473,11 +473,13 @@ sudo usermod -aG docker $USER          # cerrar la sesión SSH y volver a entrar
 sudo fallocate -l 1G /swapfile && sudo chmod 600 /swapfile
 sudo mkswap /swapfile && sudo swapon /swapfile
 echo '/swapfile none swap sw 0 0' | sudo tee -a /etc/fstab
+# Usar la swap solo como último recurso, para que la API no quede paginada en disco
+echo 'vm.swappiness=10' | sudo tee /etc/sysctl.d/99-swappiness.conf && sudo sysctl --system
 
 # Archivo de despliegue y versión a desplegar
 mkdir -p ~/churn && cd ~/churn
 curl -fsSLO https://raw.githubusercontent.com/frannsanchez/customer-churn-ml/main/compose.prod.yaml
-echo "IMAGE_TAG=1.0.0" > .env
+echo "IMAGE_TAG=1.0.1" > .env
 ```
 
 ### Runbook
@@ -499,29 +501,38 @@ Todos los comandos se corren en el servidor, dentro de `~/churn`. Compose lee la
 
 Desde afuera, la API queda en `http://<IP_DEL_SERVIDOR>/docs` (la IP externa figura en Compute Engine → VM instances).
 
+### Versiones desplegadas
+
+| Versión | Cambios |
+|---|---|
+| `v1.0.0` | Entrega final: API, CI/CD, despliegue y monitoreo de drift |
+| `v1.0.1` | Predicción de calentamiento al arrancar. En el servidor, la primera predicción después de cada deploy tardaba ~19 s (`latency_ms=18810.6` en los logs) porque recién ahí se cargaban partes de pandas y scikit-learn; las siguientes, ~25 ms. Ahora ese costo lo paga el arranque, antes de que `/health` responda |
+
+Es un ejemplo del flujo de actualización: el problema se detectó en los logs de producción, se corrigió, el CI publicó `:1.0.1` y en el servidor alcanzó con cambiar `IMAGE_TAG` y correr `pull && up -d`. Si la versión nueva fallara, el rollback es volver a `IMAGE_TAG=1.0.0`.
+
 ### Cómo detectar fallas
 
 | Qué | Cómo se ve | Qué hacer |
 |---|---|---|
 | Servicio caído | `/health` no responde o devuelve 503; `ps` muestra `unhealthy` o el contenedor reiniciándose | Revisar `logs --tail 50`. Si el proceso termina, `restart: unless-stopped` lo vuelve a levantar; un contenedor `unhealthy` que sigue corriendo **no** se reinicia solo |
 | Errores HTTP | Líneas con `status=4xx` o `status=5xx` en los logs | `logs \| grep "status=5"`; el `request_id` lleva al traceback del error |
-| Latencia alta | `latency_ms` crece en forma sostenida (hoy ronda 2 ms en `/health` y 30–40 ms en `/predict`) | Revisar CPU y memoria con `free -h` y `uptime`; la e2-micro tiene CPU limitada |
+| Latencia alta | `latency_ms` crece en forma sostenida (en el servidor ronda 2 ms en `/health` y 25–35 ms en `/predict`) | Revisar CPU y memoria con `free -h`, `uptime` y `docker stats --no-stream`; la e2-micro tiene CPU limitada |
 
 ## 14. Trazabilidad
 
 Desde cualquier predicción se puede reconstruir qué la generó y cómo llegó al servidor:
 
 ```
-Predicción                   request_id → línea de log con model_version=1 y app_version=1.0.0
+Predicción                   request_id → línea de log con model_version=1 y app_version=1.0.1
         ↓
-/health del servidor         app_version = 1.0.0, git_commit = <commit>, model_version = 1, run_id = 4261771b...
+/health del servidor         app_version = 1.0.1, git_commit = <commit>, model_version = 1, run_id = 4261771b...
         │
         ├── Aplicación ─────────────────────────────────────────────────────────────
-        │   Servidor (GCP)           ~/churn/.env: IMAGE_TAG=1.0.0
-        │   Imagen en GHCR           ghcr.io/frannsanchez/customer-churn-ml:1.0.0
+        │   Servidor (GCP)           ~/churn/.env: IMAGE_TAG=1.0.1
+        │   Imagen en GHCR           ghcr.io/frannsanchez/customer-churn-ml:1.0.1
         │                            (label org.opencontainers.image.revision = <commit>)
-        │   GitHub Actions           run del tag v1.0.0: tests en verde → build → smoke test → push
-        │   Git                      tag v1.0.0 = <commit> (código de la API)
+        │   GitHub Actions           run del tag v1.0.1: tests en verde → build → smoke test → push
+        │   Git                      tag v1.0.1 = <commit> (código de la API)
         │
         └── Modelo ─────────────────────────────────────────────────────────────────
             Model Registry           customer-churn-model v1
@@ -538,8 +549,9 @@ La información del modelo también está en `models/customer-churn-model/metada
 La API registra el inicio del servicio (con el modelo y la versión cargados) y, por cada request, el `request_id`, el método, la ruta, el código HTTP y la latencia. En cada predicción registra además el resultado, la probabilidad, el nivel de riesgo y la versión del modelo. Los errores se registran con su traceback. El header `X-Request-ID` de la respuesta permite asociar cada predicción con su línea de log.
 
 ```
-INFO - churn-api - Servicio iniciado - app 1.0.0 (commit <commit>) - modelo customer-churn-model v1 (run_id=4261771b...)
-INFO - churn-api - request_id=16e87779-... prediction=CHURN probability=0.9740 risk_level=HIGH model_version=1 app_version=1.0.0
+INFO - churn-api - Predicción de calentamiento completada en <n> ms
+INFO - churn-api - Servicio iniciado - app 1.0.1 (commit <commit>) - modelo customer-churn-model v1 (run_id=4261771b...)
+INFO - churn-api - request_id=16e87779-... prediction=CHURN probability=0.9740 risk_level=HIGH model_version=1 app_version=1.0.1
 INFO - churn-api - request_id=16e87779-... method=POST path=/predict status=200 latency_ms=44.0
 ```
 

@@ -29,12 +29,29 @@ APP_VERSION = os.getenv("APP_VERSION", "dev")
 GIT_COMMIT = os.getenv("GIT_COMMIT", "unknown")
 
 
+def warm_up(predictor: ChurnPredictor) -> None:
+    """
+    Hace una predicción de prueba con el ejemplo del contrato antes de aceptar requests.
+
+    La primera predicción carga partes de pandas y scikit-learn que no se cargan al leer
+    el modelo; en un servidor chico eso llegó a tardar ~19 s. Así ese costo lo paga el
+    arranque y no el primer cliente. Si falla, el modelo no sirve: el servicio responde 503.
+    """
+    start = time.perf_counter()
+    example = CustomerFeatures.model_config["json_schema_extra"]["example"]
+    result = predictor.predict(CustomerFeatures(**example).model_dump())
+    PredictionResponse(**result, request_id="warm-up")
+    logger.info("Predicción de calentamiento completada en %.1f ms", (time.perf_counter() - start) * 1000)
+
+
 @asynccontextmanager
 async def lifespan(app: FastAPI):
     # Si el modelo no carga, el servicio arranca igual pero /health lo informa (503)
     try:
-        app.state.predictor = ChurnPredictor()
-        meta = app.state.predictor.metadata
+        predictor = ChurnPredictor()
+        warm_up(predictor)
+        app.state.predictor = predictor
+        meta = predictor.metadata
         logger.info(
             "Servicio iniciado - app %s (commit %s) - modelo %s v%s (run_id=%s)",
             APP_VERSION, GIT_COMMIT[:7], meta["model_name"], meta["model_version"], meta["run_id"],
