@@ -1,5 +1,7 @@
 # Laboratorio de Minería de Datos - Customer Churn
 
+[![CI/CD](https://github.com/frannsanchez/customer-churn-ml/actions/workflows/ci.yml/badge.svg)](https://github.com/frannsanchez/customer-churn-ml/actions/workflows/ci.yml)
+
 Servicio de Machine Learning que estima la probabilidad de que un cliente de una empresa de telecomunicaciones abandone el servicio (*churn*) y devuelve un nivel de riesgo utilizable por otros sistemas (por ejemplo, un CRM o una campaña de retención).
 
 Proyecto integrador de ISTEA, segundo cuatrimestre 2026.
@@ -17,10 +19,11 @@ Proyecto integrador de ISTEA, segundo cuatrimestre 2026.
 9. [API REST](#9-api-rest)
 10. [Tests](#10-tests)
 11. [Docker y Docker Compose](#11-docker-y-docker-compose)
-12. [Trazabilidad](#12-trazabilidad)
-13. [Logging](#13-logging)
-14. [Limitaciones conocidas](#14-limitaciones-conocidas)
-15. [Problemas frecuentes](#15-problemas-frecuentes)
+12. [CI/CD (GitHub Actions y GHCR)](#12-cicd-github-actions-y-ghcr)
+13. [Trazabilidad](#13-trazabilidad)
+14. [Logging](#14-logging)
+15. [Limitaciones conocidas](#15-limitaciones-conocidas)
+16. [Problemas frecuentes](#16-problemas-frecuentes)
 
 ---
 
@@ -58,12 +61,16 @@ GitHub (código) ──► DVC + DagsHub (dataset y modelo exportado)
                                                         │
                                                         ▼
                                     FastAPI + Pydantic ─► pytest ─► Docker ─► Docker Compose
+                                                                              │
+                              GitHub Actions: pytest ─► build ─► smoke test ─► GHCR (imagen versionada)
 ```
 
 ## 3. Estructura del proyecto
 
 ```
 customer-churn-ml/
+├── .github/workflows/
+│   └── ci.yml              CI/CD: tests, build, smoke test y publicación en GHCR
 ├── app/                    API FastAPI
 │   ├── main.py             endpoints, logging y request_id
 │   └── schemas.py          contratos de entrada/salida (Pydantic)
@@ -384,7 +391,53 @@ Flujo completo, desde cero:
 git clone → pip install → dvc pull → pytest → docker compose up --build → POST /predict
 ```
 
-## 12. Trazabilidad
+## 12. CI/CD (GitHub Actions y GHCR)
+
+El workflow [`.github/workflows/ci.yml`](.github/workflows/ci.yml) corre en cada push o pull request a `main` y en cada tag de versión. Tiene dos jobs encadenados:
+
+```
+Tests:   checkout → Python 3.14 → pip install → dvc pull (modelo) → pytest
+              │
+              │  si algún test falla, se corta acá: no se construye ni se publica nada
+              ▼
+Docker:  dvc pull (modelo) → docker build → smoke test (/health y /predict) → push a GHCR
+```
+
+El smoke test levanta el contenedor recién construido, espera a que `/health` responda y hace una predicción real con el ejemplo del contrato. Si la imagen no arranca o no carga el modelo, no se publica.
+
+| Evento | Se publica en GHCR |
+|---|---|
+| Pull request a `main` | Nada: solo tests, build y smoke test |
+| Push a `main` | `:main` y `:sha-<commit>` |
+| Tag `vX.Y.Z` (por ejemplo `v1.0.0`) | `:X.Y.Z`, `:X.Y`, `:sha-<commit>` y `:latest` |
+
+La imagen es `ghcr.io/frannsanchez/customer-churn-ml`. En producción siempre se usa un tag fijo (`:1.0.0` o `:sha-<commit>`), nunca `:latest`, para saber exactamente qué versión está corriendo. Cada imagen lleva además la etiqueta OCI `org.opencontainers.image.revision` con el commit del que se construyó:
+
+```bash
+docker pull ghcr.io/frannsanchez/customer-churn-ml:1.0.0
+docker inspect --format '{{ index .Config.Labels "org.opencontainers.image.revision" }}' \
+  ghcr.io/frannsanchez/customer-churn-ml:1.0.0
+```
+
+### Configuración necesaria (una sola vez)
+
+| Qué | Dónde | Para qué |
+|---|---|---|
+| Secret `DAGSHUB_TOKEN` | GitHub → Settings → Secrets and variables → Actions | `dvc pull` del modelo. Usar un token de DagsHub dedicado al CI, no el personal |
+| Visibilidad pública del paquete | GitHub → Packages → `customer-churn-ml` → Package settings | Que la imagen se pueda bajar sin credenciales (por defecto nace privada) |
+
+La publicación en GHCR usa el `GITHUB_TOKEN` que GitHub genera en cada ejecución, así que no requiere otro secret.
+
+### Publicar una versión
+
+```bash
+git tag -a v1.0.0 -m "Versión 1.0.0"
+git push origin v1.0.0
+```
+
+El workflow del tag publica `ghcr.io/frannsanchez/customer-churn-ml:1.0.0`. El estado de cada ejecución se ve en la pestaña **Actions** del repositorio.
+
+## 13. Trazabilidad
 
 Desde cualquier predicción se puede reconstruir su origen:
 
@@ -402,7 +455,7 @@ DVC                          data/raw/customer_churn_historical.csv.dvc (mismo m
 
 Esa misma información está en `models/customer-churn-model/metadata.json`.
 
-## 13. Logging
+## 14. Logging
 
 La API registra el inicio del servicio (con el modelo y la versión cargados) y, por cada request, el `request_id`, el método, la ruta, el código HTTP y la latencia. En cada predicción registra además el resultado, la probabilidad, el nivel de riesgo y la versión del modelo. Los errores se registran con su traceback. El header `X-Request-ID` de la respuesta permite asociar cada predicción con su línea de log.
 
@@ -412,14 +465,14 @@ INFO - churn-api - request_id=16e87779-... prediction=CHURN probability=0.9740 r
 INFO - churn-api - request_id=16e87779-... method=POST path=/predict status=200 latency_ms=44.0
 ```
 
-## 14. Limitaciones conocidas
+## 15. Limitaciones conocidas
 
 - **Probabilidades no calibradas:** `class_weight="balanced"` hace que el modelo sobreestime la probabilidad de churn. Las probabilidades sirven para ordenar a los clientes por riesgo, pero no deben leerse como probabilidades reales.
 - **Umbrales definidos sobre el set de test:** lo ideal sería un set de validación separado. Con más datos se podrían ajustar usando validación cruzada.
 - **Costos estimados en forma cualitativa:** la priorización del recall no se basa en costos reales de retención ni en el valor de cada cliente.
 - **Un solo dataset histórico:** todavía no se midió el desempeño con datos nuevos ni el drift. Ambas cosas están previstas para la entrega final.
 
-## 15. Problemas frecuentes
+## 16. Problemas frecuentes
 
 | Síntoma | Causa y solución |
 |---|---|
@@ -429,3 +482,5 @@ INFO - churn-api - request_id=16e87779-... method=POST path=/predict status=200 
 | `pytest` falla con `FileNotFoundError` en `models/` | Falta hacer `dvc pull`. |
 | `/health` devuelve 503 | El contenedor no encuentra el modelo. Hacer `dvc pull` y reconstruir la imagen con `docker compose up --build -d`. |
 | La terminal queda trabada mostrando `(END)` después de `git log` | Es el paginador de Git: salir con `q`. |
+| El workflow falla en "Descargar el modelo" con `Falta el secret DAGSHUB_TOKEN` o 401 | El secret no está cargado o el token fue revocado. Generar uno nuevo en DagsHub y actualizar el secret en GitHub. |
+| `docker pull ghcr.io/...` responde `denied` o `unauthorized` | El paquete sigue privado. Cambiar la visibilidad a pública en Package settings. |
