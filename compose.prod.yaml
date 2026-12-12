@@ -1,0 +1,23 @@
+# Despliegue en el host Linux de producción.
+# No construye nada: usa la imagen que publica el CI en GHCR (el modelo ya viene adentro),
+# así que en el servidor solo hacen falta Docker y este archivo.
+#
+#   docker compose -f compose.prod.yaml up -d
+#
+# IMAGE_TAG elige la versión a desplegar. Usar siempre una versión fija, no latest.
+
+services:
+  api:
+    image: ghcr.io/frannsanchez/customer-churn-ml:${IMAGE_TAG:-1.0.0}
+    container_name: customer-churn-api
+    ports:
+      - "${API_PORT:-80}:8000"
+    environment:
+      LOG_LEVEL: ${LOG_LEVEL:-INFO}
+    restart: unless-stopped
+    # Rotación de logs para no llenar el disco del servidor
+    logging:
+      driver: json-file
+      options:
+        max-size: "10m"
+        max-file: "3"
