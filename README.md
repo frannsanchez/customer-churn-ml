@@ -20,10 +20,12 @@ Proyecto integrador de ISTEA, segundo cuatrimestre 2026.
 10. [Tests](#10-tests)
 11. [Docker y Docker Compose](#11-docker-y-docker-compose)
 12. [CI/CD (GitHub Actions y GHCR)](#12-cicd-github-actions-y-ghcr)
-13. [Trazabilidad](#13-trazabilidad)
-14. [Logging](#14-logging)
-15. [Limitaciones conocidas](#15-limitaciones-conocidas)
-16. [Problemas frecuentes](#16-problemas-frecuentes)
+13. [Despliegue en producción y runbook](#13-despliegue-en-producción-y-runbook)
+14. [Trazabilidad](#14-trazabilidad)
+15. [Logging](#15-logging)
+16. [Monitoreo de drift (Evidently)](#16-monitoreo-de-drift-evidently)
+17. [Limitaciones conocidas](#17-limitaciones-conocidas)
+18. [Problemas frecuentes](#18-problemas-frecuentes)
 
 ---
 
@@ -76,6 +78,9 @@ customer-churn-ml/
 │   └── schemas.py          contratos de entrada/salida (Pydantic)
 ├── data/raw/               dataset (versionado con DVC, no con Git)
 ├── models/                 modelo exportado del Model Registry (DVC)
+├── monitoring/
+│   ├── drift_report.py     análisis de data drift con Evidently
+│   └── reports/            reportes HTML y resumen JSON del último análisis
 ├── notebooks/              exploración inicial y EDA
 ├── scripts/
 │   └── export_model.py     baja una versión del Model Registry a models/
@@ -437,11 +442,77 @@ git push origin v1.0.0
 
 El workflow del tag publica `ghcr.io/frannsanchez/customer-churn-ml:1.0.0`. El estado de cada ejecución se ve en la pestaña **Actions** del repositorio.
 
-## 13. Trazabilidad
+## 13. Despliegue en producción y runbook
+
+El servicio corre en una VM de Google Cloud, distinta a las máquinas de desarrollo:
+
+| | |
+|---|---|
+| Máquina | Compute Engine `e2-micro` (2 vCPU compartidas, 1 GB de RAM + 1 GB de swap), región `us-central1` |
+| Sistema | Ubuntu 24.04 LTS (x86/64), Docker Engine con el plugin de Compose |
+| Puerto | 80 (regla de firewall "Allow HTTP traffic") → 8000 del contenedor |
+| Archivos en el servidor | Solo `~/churn/compose.prod.yaml` y `~/churn/.env` |
+
+El servidor no tiene el código, ni DVC, ni Python, ni credenciales: baja la imagen pública que publicó el CI en GHCR, que ya trae el modelo adentro. [`compose.prod.yaml`](compose.prod.yaml) usa `image:` en vez de `build:`, reinicia el contenedor si el proceso termina y rota los logs (3 archivos de 10 MB) para no llenar el disco.
+
+### Preparar un servidor nuevo (una sola vez)
+
+```bash
+# Docker + plugin de Compose (si falla con "Could not get lock", esperar a que
+# termine la actualización automática del primer arranque y repetir)
+curl -fsSL https://get.docker.com -o get-docker.sh
+sudo sh get-docker.sh
+sudo usermod -aG docker $USER          # cerrar la sesión SSH y volver a entrar
+
+# 1 GB de swap: la e2-micro tiene poca RAM
+sudo fallocate -l 1G /swapfile && sudo chmod 600 /swapfile
+sudo mkswap /swapfile && sudo swapon /swapfile
+echo '/swapfile none swap sw 0 0' | sudo tee -a /etc/fstab
+
+# Archivo de despliegue y versión a desplegar
+mkdir -p ~/churn && cd ~/churn
+curl -fsSLO https://raw.githubusercontent.com/frannsanchez/customer-churn-ml/main/compose.prod.yaml
+echo "IMAGE_TAG=1.0.0" > .env
+```
+
+### Runbook
+
+Todos los comandos se corren en el servidor, dentro de `~/churn`. Compose lee la versión a desplegar (`IMAGE_TAG`) del archivo `.env`.
+
+| Acción | Comando |
+|---|---|
+| Levantar el servicio | `docker compose -f compose.prod.yaml up -d` |
+| Ver el estado (tiene que decir `healthy`) | `docker compose -f compose.prod.yaml ps` |
+| Ver los logs en vivo | `docker compose -f compose.prod.yaml logs -f` |
+| Buscar una predicción por su `request_id` | `docker compose -f compose.prod.yaml logs \| grep <request_id>` |
+| Detener el servicio | `docker compose -f compose.prod.yaml down` |
+| Actualizar a una versión nueva | editar `IMAGE_TAG` en `.env` y correr `docker compose -f compose.prod.yaml pull && docker compose -f compose.prod.yaml up -d` |
+| Volver a la versión anterior (rollback) | poner el tag anterior en `.env` y correr el mismo comando de actualización |
+| Verificar qué está corriendo | `curl -s localhost/health` (modelo) y `docker inspect --format '{{ index .Config.Labels "org.opencontainers.image.revision" }}' customer-churn-api` (commit de la imagen) |
+
+`IMAGE_TAG` siempre es una versión fija (`1.0.0`) o un commit (`sha-<commit>`), nunca `latest` ni `main`: esos tags se mueven, y no permitirían saber con certeza qué código está corriendo.
+
+Desde afuera, la API queda en `http://<IP_DEL_SERVIDOR>/docs` (la IP externa figura en Compute Engine → VM instances).
+
+### Cómo detectar fallas
+
+| Qué | Cómo se ve | Qué hacer |
+|---|---|---|
+| Servicio caído | `/health` no responde o devuelve 503; `ps` muestra `unhealthy` o el contenedor reiniciándose | Revisar `logs --tail 50`. Si el proceso termina, `restart: unless-stopped` lo vuelve a levantar; un contenedor `unhealthy` que sigue corriendo **no** se reinicia solo |
+| Errores HTTP | Líneas con `status=4xx` o `status=5xx` en los logs | `logs \| grep "status=5"`; el `request_id` lleva al traceback del error |
+| Latencia alta | `latency_ms` crece en forma sostenida (hoy ronda 2 ms en `/health` y 30–40 ms en `/predict`) | Revisar CPU y memoria con `free -h` y `uptime`; la e2-micro tiene CPU limitada |
+
+## 14. Trazabilidad
 
 Desde cualquier predicción se puede reconstruir su origen:
 
 ```
+Servidor (GCP)               ~/churn/.env: IMAGE_TAG=1.0.0
+        ↓
+Imagen en GHCR               ghcr.io/frannsanchez/customer-churn-ml:1.0.0
+        ↓                    label org.opencontainers.image.revision = <commit>
+GitHub Actions               el run del tag v1.0.0 (tests en verde) que la construyó
+        ↓
 Respuesta de /predict        model_version = "1"
         ↓
 /health                      run_id = 4261771b72fa42aca608cf1fa3867b3e
@@ -455,7 +526,7 @@ DVC                          data/raw/customer_churn_historical.csv.dvc (mismo m
 
 Esa misma información está en `models/customer-churn-model/metadata.json`.
 
-## 14. Logging
+## 15. Logging
 
 La API registra el inicio del servicio (con el modelo y la versión cargados) y, por cada request, el `request_id`, el método, la ruta, el código HTTP y la latencia. En cada predicción registra además el resultado, la probabilidad, el nivel de riesgo y la versión del modelo. Los errores se registran con su traceback. El header `X-Request-ID` de la respuesta permite asociar cada predicción con su línea de log.
 
@@ -465,14 +536,62 @@ INFO - churn-api - request_id=16e87779-... prediction=CHURN probability=0.9740 r
 INFO - churn-api - request_id=16e87779-... method=POST path=/predict status=200 latency_ms=44.0
 ```
 
-## 15. Limitaciones conocidas
+## 16. Monitoreo de drift (Evidently)
+
+Los logs responden si el servicio funciona. El drift responde otra pregunta: **¿los clientes sobre los que predecimos se siguen pareciendo a los clientes con los que entrenamos?** Si cambian, el modelo puede empezar a predecir mal aunque el servicio funcione perfecto.
+
+```bash
+python -m monitoring.drift_report     # requiere dvc pull (dataset y modelo)
+```
+
+El script compara la **referencia** (el set de entrenamiento, 5.634 clientes) contra dos lotes, y en los dos agrega como columna la probabilidad que predice el modelo, para medir también el drift de la salida:
+
+| Escenario | Qué es | Para qué |
+|---|---|---|
+| `control` | El set de test (1.409 clientes) sin modificar | Viene de la misma distribución: no debería haber drift. Verifica que el método no da falsas alarmas |
+| `simulado` | El set de test con tres cambios de negocio plausibles: (1) la mitad de los contratos anuales y bianuales pasa a mensual, (2) el 35 % de los clientes son altas recientes de 0 a 6 meses, (3) aumento del 15 % en el cargo mensual | Simula un lote de producción unos meses después, con una campaña comercial y un aumento de precios |
+
+Evidently elige el test según el tipo de variable: distancia de **Wasserstein** normalizada para las numéricas y distancia de **Jensen-Shannon** para las categóricas, con umbral 0,1 en ambos casos.
+
+### Resultados
+
+| | Referencia | Control | Simulado |
+|---|---|---|---|
+| Variables con drift | — | **0 de 19** | **4 de 19** |
+| Drift en la probabilidad predicha | — | No | **Sí** (Wasserstein 0,72) |
+| Probabilidad media de churn | 0,422 | 0,418 | **0,623** |
+| Clientes predichos como CHURN | 39,5 % | 39,6 % | **66,8 %** |
+| Riesgo LOW / MEDIUM / HIGH | — | 52 % / 26 % / 21 % | **26 % / 24 % / 50 %** |
+
+Variables con drift en el escenario simulado:
+
+| Variable | Método | Score | Interpretación |
+|---|---|---|---|
+| `tenure` | Wasserstein | 0,61 | Llegan muchos clientes nuevos: es el cambio más fuerte |
+| `TotalCharges` | Wasserstein | 0,48 | No se modificó directamente: cambia porque depende de `tenure` y del cargo mensual |
+| `MonthlyCharges` | Wasserstein | 0,41 | El aumento de precios desplaza toda la distribución |
+| `Contract` | Jensen-Shannon | 0,17 | Crece la proporción de contratos mensuales |
+
+Las otras 15 variables quedan con scores de 0,02 o menos, igual que en el control.
+
+### Interpretación
+
+- **El método detecta lo que cambió, y solo eso.** En el control no hay falsas alarmas; en el simulado aparecen exactamente las variables tocadas, más `TotalCharges`, que deriva de ellas.
+- **Este drift sí afecta al modelo.** Las variables que cambiaron están entre las de más peso en la regresión logística: los coeficientes más grandes son `Contract = Month-to-month` (+1,22), `Contract = Two year` (−1,06), `MonthlyCharges` (+1,06) y `tenure` (−0,53). Más contratos mensuales, cargos más altos y menos antigüedad empujan todos hacia el churn. Por eso el modelo pasa de marcar como HIGH al 21 % de los clientes a marcar al 50 %.
+- **Drift no significa reentrenar.** El reporte muestra que las entradas cambiaron, no que el modelo empeoró. Puede que esos clientes realmente tengan más riesgo, y entonces el modelo está haciendo bien su trabajo. Lo que corresponde es investigar el origen del cambio (acá, una campaña y un aumento de precios conocidos), esperar a tener etiquetas reales (qué clientes efectivamente se fueron) para medir recall y precision, y recién con eso decidir si recalibrar los umbrales, reentrenar con datos nuevos o no hacer nada.
+- **Impacto operativo inmediato:** con el doble de clientes en HIGH, el equipo de retención recibiría el doble de casos. Aunque el modelo esté bien, eso puede exigir revisar la capacidad del equipo o el umbral de riesgo.
+
+Los reportes interactivos quedan en [`monitoring/reports/`](monitoring/reports/): `drift_control.html` y `drift_simulado.html`, que se abren en el navegador sin conexión, y `drift_summary.json`, con el detalle por variable. El escenario simulado usa una semilla fija, así que el análisis es reproducible.
+
+## 17. Limitaciones conocidas
 
 - **Probabilidades no calibradas:** `class_weight="balanced"` hace que el modelo sobreestime la probabilidad de churn. Las probabilidades sirven para ordenar a los clientes por riesgo, pero no deben leerse como probabilidades reales.
 - **Umbrales definidos sobre el set de test:** lo ideal sería un set de validación separado. Con más datos se podrían ajustar usando validación cruzada.
 - **Costos estimados en forma cualitativa:** la priorización del recall no se basa en costos reales de retención ni en el valor de cada cliente.
-- **Un solo dataset histórico:** todavía no se midió el desempeño con datos nuevos ni el drift. Ambas cosas están previstas para la entrega final.
+- **Un solo dataset histórico:** no hay datos reales de producción. El análisis de drift usa un lote simulado, y no se pudo medir el desempeño del modelo con datos nuevos porque eso requiere etiquetas reales (saber qué clientes efectivamente se fueron).
+- **Monitoreo manual:** los logs y el drift se revisan a mano. En un entorno real se centralizarían los logs, se programaría el análisis de drift sobre las requests reales y se agregarían alertas (por ejemplo, si `/health` falla o crece la latencia).
 
-## 16. Problemas frecuentes
+## 18. Problemas frecuentes
 
 | Síntoma | Causa y solución |
 |---|---|
