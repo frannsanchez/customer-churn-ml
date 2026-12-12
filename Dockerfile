@@ -25,7 +25,9 @@ USER appuser
 
 EXPOSE 8000
 
-HEALTHCHECK --interval=30s --timeout=5s --start-period=10s --retries=3 \
+# Margen amplio: en un servidor chico (e2-micro) solo arrancar el intérprete de Python
+# del chequeo puede tardar varios segundos mientras la CPU está ocupada
+HEALTHCHECK --interval=30s --timeout=15s --start-period=60s --retries=3 \
     CMD python -c "import urllib.request; urllib.request.urlopen('http://localhost:8000/health')" || exit 1
 
 CMD ["uvicorn", "app.main:app", "--host", "0.0.0.0", "--port", "8000"]
