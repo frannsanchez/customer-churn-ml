@@ -20,6 +20,13 @@ COPY src/inference/ src/inference/
 # Modelo exportado desde el Model Registry (se obtiene con `dvc pull`)
 COPY models/customer-churn-model/ models/customer-churn-model/
 
+# Versión y commit que informa /health. Los pasa el CI con --build-arg;
+# van después del código para no invalidar la caché de las capas anteriores.
+ARG APP_VERSION=dev
+ARG GIT_COMMIT=unknown
+ENV APP_VERSION=${APP_VERSION} \
+    GIT_COMMIT=${GIT_COMMIT}
+
 RUN useradd --create-home appuser
 USER appuser
 

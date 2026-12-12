@@ -281,11 +281,13 @@ En Windows conviene probar desde Swagger antes que con `curl`, porque PowerShell
 
 ### `GET /health`
 
-Indica si el servicio está operativo y qué modelo tiene cargado.
+Indica si el servicio está operativo, qué versión de la aplicación corre y qué modelo tiene cargado.
 
 ```json
 {
   "status": "ok",
+  "app_version": "1.0.0",
+  "git_commit": "<commit completo del que se construyó la imagen>",
   "model_loaded": true,
   "model_name": "customer-churn-model",
   "model_version": "1",
@@ -294,6 +296,8 @@ Indica si el servicio está operativo y qué modelo tiene cargado.
 ```
 
 Devuelve **503** con `"status": "unavailable"` si el modelo no se pudo cargar.
+
+`app_version` y `git_commit` los fija el CI al construir la imagen (`1.0.0` para el tag `v1.0.0`, `main` para un push a `main`). En desarrollo, o con una imagen construida a mano, valen `dev` y `unknown`.
 
 ### `POST /predict`
 
@@ -389,6 +393,7 @@ Para levantar la API sin Docker, durante el desarrollo: `uvicorn app.main:app --
 | `API_PORT` | `8000` | Puerto publicado en el host (`API_PORT=8080 docker compose up -d`) |
 | `LOG_LEVEL` | `INFO` | Nivel de logging |
 | `MODEL_DIR` | `/app/models/customer-churn-model` | Carpeta del modelo dentro del contenedor |
+| `APP_VERSION`, `GIT_COMMIT` | `dev`, `unknown` | Versión y commit que informa `/health`. Se fijan al construir la imagen con `--build-arg` (lo hace el CI) |
 
 Flujo completo, desde cero:
 
@@ -488,7 +493,7 @@ Todos los comandos se corren en el servidor, dentro de `~/churn`. Compose lee la
 | Detener el servicio | `docker compose -f compose.prod.yaml down` |
 | Actualizar a una versión nueva | editar `IMAGE_TAG` en `.env` y correr `docker compose -f compose.prod.yaml pull && docker compose -f compose.prod.yaml up -d` |
 | Volver a la versión anterior (rollback) | poner el tag anterior en `.env` y correr el mismo comando de actualización |
-| Verificar qué está corriendo | `curl -s localhost/health` (modelo) y `docker inspect --format '{{ index .Config.Labels "org.opencontainers.image.revision" }}' customer-churn-api` (commit de la imagen) |
+| Verificar qué está corriendo | `curl -s localhost/health`: devuelve versión de la app, commit y versión del modelo |
 
 `IMAGE_TAG` siempre es una versión fija (`1.0.0`) o un commit (`sha-<commit>`), nunca `latest` ni `main`: esos tags se mueven, y no permitirían saber con certeza qué código está corriendo.
 
@@ -504,35 +509,37 @@ Desde afuera, la API queda en `http://<IP_DEL_SERVIDOR>/docs` (la IP externa fig
 
 ## 14. Trazabilidad
 
-Desde cualquier predicción se puede reconstruir su origen:
+Desde cualquier predicción se puede reconstruir qué la generó y cómo llegó al servidor:
 
 ```
-Servidor (GCP)               ~/churn/.env: IMAGE_TAG=1.0.0
+Predicción                   request_id → línea de log con model_version=1 y app_version=1.0.0
         ↓
-Imagen en GHCR               ghcr.io/frannsanchez/customer-churn-ml:1.0.0
-        ↓                    label org.opencontainers.image.revision = <commit>
-GitHub Actions               el run del tag v1.0.0 (tests en verde) que la construyó
-        ↓
-Respuesta de /predict        model_version = "1"
-        ↓
-/health                      run_id = 4261771b72fa42aca608cf1fa3867b3e
-        ↓
-MLflow (DagsHub)             run exp12_logistic_regression_all_balanced
-        ↓                    tags: mlflow.source.git.commit = 4ed5c0a
-Git                          commit 4ed5c0a (código con el que se entrenó)
-        ↓                    tags: data_md5 = 178571792c566f067e3d16b5fb913026
-DVC                          data/raw/customer_churn_historical.csv.dvc (mismo md5)
+/health del servidor         app_version = 1.0.0, git_commit = <commit>, model_version = 1, run_id = 4261771b...
+        │
+        ├── Aplicación ─────────────────────────────────────────────────────────────
+        │   Servidor (GCP)           ~/churn/.env: IMAGE_TAG=1.0.0
+        │   Imagen en GHCR           ghcr.io/frannsanchez/customer-churn-ml:1.0.0
+        │                            (label org.opencontainers.image.revision = <commit>)
+        │   GitHub Actions           run del tag v1.0.0: tests en verde → build → smoke test → push
+        │   Git                      tag v1.0.0 = <commit> (código de la API)
+        │
+        └── Modelo ─────────────────────────────────────────────────────────────────
+            Model Registry           customer-churn-model v1
+            MLflow (DagsHub)         run exp12_logistic_regression_all_balanced (run_id 4261771b...)
+                                     tags: mlflow.source.git.commit = 4ed5c0a, data_md5 = 1785717...
+            Git                      commit 4ed5c0a (código con el que se entrenó)
+            DVC                      data/raw/customer_churn_historical.csv.dvc (mismo md5)
 ```
 
-Esa misma información está en `models/customer-churn-model/metadata.json`.
+La información del modelo también está en `models/customer-churn-model/metadata.json`, dentro de la imagen.
 
 ## 15. Logging
 
 La API registra el inicio del servicio (con el modelo y la versión cargados) y, por cada request, el `request_id`, el método, la ruta, el código HTTP y la latencia. En cada predicción registra además el resultado, la probabilidad, el nivel de riesgo y la versión del modelo. Los errores se registran con su traceback. El header `X-Request-ID` de la respuesta permite asociar cada predicción con su línea de log.
 
 ```
-INFO - churn-api - Servicio iniciado - modelo customer-churn-model v1 (run_id=4261771b...)
-INFO - churn-api - request_id=16e87779-... prediction=CHURN probability=0.9740 risk_level=HIGH model_version=1
+INFO - churn-api - Servicio iniciado - app 1.0.0 (commit <commit>) - modelo customer-churn-model v1 (run_id=4261771b...)
+INFO - churn-api - request_id=16e87779-... prediction=CHURN probability=0.9740 risk_level=HIGH model_version=1 app_version=1.0.0
 INFO - churn-api - request_id=16e87779-... method=POST path=/predict status=200 latency_ms=44.0
 ```
 

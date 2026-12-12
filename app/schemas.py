@@ -75,6 +75,8 @@ class PredictionResponse(BaseModel):
 
 class HealthResponse(BaseModel):
     status: Literal["ok", "unavailable"]
+    app_version: str = Field(description="Versión de la aplicación (tag de la imagen)")
+    git_commit: str = Field(description="Commit del que se construyó la imagen")
     model_loaded: bool
     model_name: Optional[str] = None
     model_version: Optional[str] = None

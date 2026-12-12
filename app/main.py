@@ -23,6 +23,11 @@ logging.basicConfig(
 )
 logger = logging.getLogger("churn-api")
 
+# Versión de la aplicación y commit del que se construyó la imagen. Los define el CI
+# al construirla (build args del Dockerfile); en desarrollo quedan los valores por defecto.
+APP_VERSION = os.getenv("APP_VERSION", "dev")
+GIT_COMMIT = os.getenv("GIT_COMMIT", "unknown")
+
 
 @asynccontextmanager
 async def lifespan(app: FastAPI):
@@ -31,8 +36,8 @@ async def lifespan(app: FastAPI):
         app.state.predictor = ChurnPredictor()
         meta = app.state.predictor.metadata
         logger.info(
-            "Servicio iniciado - modelo %s v%s (run_id=%s)",
-            meta["model_name"], meta["model_version"], meta["run_id"],
+            "Servicio iniciado - app %s (commit %s) - modelo %s v%s (run_id=%s)",
+            APP_VERSION, GIT_COMMIT[:7], meta["model_name"], meta["model_version"], meta["run_id"],
         )
     except Exception:
         app.state.predictor = None
@@ -44,7 +49,7 @@ async def lifespan(app: FastAPI):
 app = FastAPI(
     title="Customer Churn API",
     description="Estima la probabilidad de abandono de un cliente de telecomunicaciones.",
-    version="0.2.0",
+    version=APP_VERSION,
     lifespan=lifespan,
 )
 
@@ -76,11 +81,15 @@ def health(request: Request):
     if predictor is None:
         return JSONResponse(
             status_code=503,
-            content=HealthResponse(status="unavailable", model_loaded=False).model_dump(),
+            content=HealthResponse(
+                status="unavailable", app_version=APP_VERSION, git_commit=GIT_COMMIT, model_loaded=False,
+            ).model_dump(),
         )
     meta = predictor.metadata
     return HealthResponse(
         status="ok",
+        app_version=APP_VERSION,
+        git_commit=GIT_COMMIT,
         model_loaded=True,
         model_name=meta["model_name"],
         model_version=meta["model_version"],
@@ -102,8 +111,8 @@ def predict(customer: CustomerFeatures, request: Request):
         raise HTTPException(status_code=500, detail="Error interno al generar la predicción")
 
     logger.info(
-        "request_id=%s prediction=%s probability=%.4f risk_level=%s model_version=%s",
+        "request_id=%s prediction=%s probability=%.4f risk_level=%s model_version=%s app_version=%s",
         request_id, result["prediction"], result["probability"],
-        result["risk_level"], result["model_version"],
+        result["risk_level"], result["model_version"], APP_VERSION,
     )
     return PredictionResponse(**result, request_id=request_id)

@@ -14,6 +14,9 @@ def test_health_ok(client):
     assert body["model_loaded"] is True
     assert body["model_version"]
     assert body["run_id"]
+    # Versión de la app y commit: en los tests quedan los valores por defecto
+    assert body["app_version"]
+    assert body["git_commit"]
 
 
 def test_predict_valido(client, valid_customer):
