@@ -14,5 +14,6 @@ mlruns/
 mlflow.db
 data/
 notebooks/
+monitoring/
 tests/
 *.md
