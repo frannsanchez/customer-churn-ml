@@ -474,7 +474,12 @@ sudo fallocate -l 1G /swapfile && sudo chmod 600 /swapfile
 sudo mkswap /swapfile && sudo swapon /swapfile
 echo '/swapfile none swap sw 0 0' | sudo tee -a /etc/fstab
 # Usar la swap solo como último recurso, para que la API no quede paginada en disco
-echo 'vm.swappiness=10' | sudo tee /etc/sysctl.d/99-swappiness.conf && sudo sysctl --system
+echo 'vm.swappiness=10' | sudo tee /etc/sysctl.d/99-swappiness.conf
+# Docker necesita reenvío de paquetes para que el tráfico de afuera llegue al contenedor.
+# La imagen de Google Cloud lo desactiva en /etc/sysctl.d/60-gce-network-security.conf;
+# este archivo se aplica después (orden alfabético) y lo deja activado
+echo 'net.ipv4.ip_forward=1' | sudo tee /etc/sysctl.d/99-docker-forward.conf
+sudo sysctl --system
 
 # Archivo de despliegue y versión a desplegar
 mkdir -p ~/churn && cd ~/churn
@@ -515,6 +520,7 @@ Es un ejemplo del flujo de actualización: el problema se detectó en los logs d
 | Qué | Cómo se ve | Qué hacer |
 |---|---|---|
 | Servicio caído | `/health` no responde o devuelve 503; `ps` muestra `unhealthy` o el contenedor reiniciándose | Revisar `logs --tail 50`. Si el proceso termina, `restart: unless-stopped` lo vuelve a levantar; un contenedor `unhealthy` que sigue corriendo **no** se reinicia solo |
+| API inaccesible desde afuera, pero `healthy` adentro | `curl localhost/health` responde en la VM; desde afuera, `http://<IP>/` da timeout | `sysctl net.ipv4.ip_forward`: si da `0`, el reenvío está apagado y Docker no puede pasar el tráfico al contenedor. Ver "Preparar un servidor nuevo". Si da `1`, revisar la regla `default-allow-http` del firewall de Google Cloud |
 | Errores HTTP | Líneas con `status=4xx` o `status=5xx` en los logs | `logs \| grep "status=5"`; el `request_id` lleva al traceback del error |
 | Latencia alta | `latency_ms` crece en forma sostenida (en el servidor ronda 2 ms en `/health` y 25–35 ms en `/predict`) | Revisar CPU y memoria con `free -h`, `uptime` y `docker stats --no-stream`; la e2-micro tiene CPU limitada |
 
